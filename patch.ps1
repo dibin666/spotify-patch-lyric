@@ -304,7 +304,7 @@ function Test-SpaAssets([string]$Spa, $Assets) {
     $archive = [IO.Compression.ZipFile]::OpenRead($Spa)
     try {
         $names = @(($Assets.Keys | ForEach-Object { "$AssetDir/$_" } | Sort-Object) -join '|')
-        $present = @($archive.Entries | Where-Object { $_.FullName.StartsWith("$AssetDir/") } | ForEach-Object { $_.FullName } | Sort-Object) -join '|'
+        $present = @($archive.Entries | Where-Object { $_.FullName.StartsWith("$AssetDir/") -and $_.FullName -ne "$AssetDir/" } | ForEach-Object { $_.FullName } | Sort-Object) -join '|'
         if ($present -ne $names) { return $false }
         foreach ($key in $Assets.Keys) {
             $entry = $archive.GetEntry("$AssetDir/$key")
@@ -314,6 +314,37 @@ function Test-SpaAssets([string]$Spa, $Assets) {
         }
         return $true
     } finally { $archive.Dispose() }
+}
+
+function Get-SpaBaseSig([string]$Spa) {
+    $archive = [IO.Compression.ZipFile]::OpenRead($Spa)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $sb = New-Object Text.StringBuilder
+        $entries = @($archive.Entries | Where-Object {
+            $n = $_.FullName
+            $n -ne 'index.html' -and $n -ne "$AssetDir/" -and -not $n.StartsWith("$AssetDir/") -and -not $n.EndsWith('/')
+        } | Sort-Object FullName)
+        foreach ($entry in $entries) {
+            if ($null -ne $entry.PSObject.Properties['Crc32']) {
+                $null = $sb.Append($entry.FullName).Append('|').Append($entry.Crc32).Append('|').Append($entry.Length).Append("`n")
+            } else {
+                $null = $sb.Append($entry.FullName).Append('|').Append($entry.Length)
+                if ($entry.FullName -match '^(xpui|vendor~xpui|home-)[^/]*\.(js|css)$') {
+                    $stream = $entry.Open()
+                    try {
+                        $h = -join ($sha.ComputeHash($stream) | ForEach-Object { $_.ToString('x2') })
+                    } finally { $stream.Dispose() }
+                    $null = $sb.Append('|').Append($h)
+                }
+                $null = $sb.Append("`n")
+            }
+        }
+        return (-join ($sha.ComputeHash($Utf8.GetBytes($sb.ToString())) | ForEach-Object { $_.ToString('x2') }))
+    } finally {
+        $sha.Dispose()
+        $archive.Dispose()
+    }
 }
 
 function Write-PatchedSpa([string]$Source, [string]$Target, [string]$Html, $Assets) {
@@ -365,7 +396,17 @@ function Invoke-Patch([string]$Dir, $Bundle) {
         # Fresh (possibly freshly updated) archive from Spotify: it becomes the new original.
         Copy-Item -LiteralPath $spa -Destination $backup -Force
     }
-    elseif (-not (Test-Path -LiteralPath $backup) -and $current -ne $wanted) { Fail 'xpui.spa 已被修改但备份缺失，请重新安装 Spotify 后再试' }
+    elseif (Test-Path -LiteralPath $backup) {
+        $sameBase = $false
+        try { $sameBase = (Get-SpaBaseSig $backup) -eq (Get-SpaBaseSig $spa) } catch { $sameBase = $false }
+        if (-not $sameBase) {
+            # Another patcher (e.g. SpotX) modified xpui.spa on top of spot-lyric:
+            # refresh the backup from the current archive (stripped of spot-lyric).
+            $cleanHtml = [regex]::Replace($html, $BlockPattern, '')
+            Write-PatchedSpa $spa $backup $cleanHtml @{}
+        }
+    }
+    elseif ($current -ne $wanted) { Fail 'xpui.spa 已被修改但备份缺失，请重新安装 Spotify 后再试' }
     # Repairing drifted assets without a backup: the archive itself is the base —
     # its index.html is already injected and Add-Injection normalises the block.
     if (Test-Path -LiteralPath $backup) { $source = $backup; $html = Read-ZipText $backup 'index.html' }
@@ -388,7 +429,11 @@ function Invoke-Restore([string]$Dir) {
     $spa = Join-Path $apps 'xpui.spa'
     $backup = $spa + $BackupSuffix
     if ((Test-Path -LiteralPath $spa) -and (Get-Marker (Read-ZipText $spa 'index.html'))) {
-        if (Test-Path -LiteralPath $backup) { Copy-Item -LiteralPath $backup -Destination $spa -Force }
+        $sameBase = $false
+        if (Test-Path -LiteralPath $backup) {
+            try { $sameBase = (Get-SpaBaseSig $backup) -eq (Get-SpaBaseSig $spa) } catch { $sameBase = $false }
+        }
+        if ((Test-Path -LiteralPath $backup) -and $sameBase) { Copy-Item -LiteralPath $backup -Destination $spa -Force }
         else { Write-PatchedSpa $spa $spa ([regex]::Replace((Read-ZipText $spa 'index.html'), $BlockPattern, '')) @{} }
         $done = $true
     }

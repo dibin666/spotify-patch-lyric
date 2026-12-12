@@ -35,6 +35,8 @@ if [[ -z $ROOT || ! -f $ROOT/src/app.js ]]; then
     rm -f "$tmp/install.sh"
   done
   [[ -f $tmp/install.sh ]] || { echo "[spot-lyric] 下载失败，请检查网络后重试" >&2; exit 1; }
+  # Drain the piped script so curl does not fail with SIGPIPE (exit 23) when patch.sh exceeds the pipe buffer.
+  [[ ! -t 0 ]] && cat >/dev/null 2>&1 || true
   # Prompts need the terminal even though this script arrived through a pipe.
   if [[ ! -t 0 ]] && { : < /dev/tty; } 2>/dev/null; then exec bash "$tmp/install.sh" "$@" < /dev/tty; fi
   exec bash "$tmp/install.sh" "$@"
@@ -104,6 +106,7 @@ die()  { printf '%s %s\n' "$(paint '1;31' '[spot-lyric]')" "$*" >&2; exit 1; }
 # -------------------------------------------------------------- options ---
 # Long options may be written --name, -name or PowerShell style (-Server, -NoRestart).
 COMMAND=""; MODE=""; REQUEST=""; SERVER=""; SPOTIFY_PATH="${SPOTIFY_PATH:-}"; RESTART=auto; HOOK=""; YES=0
+DEFER_SPOTX=0; AFTER_SPOTX=0
 INTERNAL_APPS=""
 SERVER_RE='^https?://[A-Za-z0-9._~:/-]+$'
 while [[ $# -gt 0 ]]; do
@@ -153,6 +156,8 @@ while [[ $# -gt 0 ]]; do
     norestart) RESTART=no ;;
     hook) HOOK=on ;;
     nohook) HOOK=off ;;
+    deferspotx) DEFER_SPOTX=1 ;;
+    afterspotx) AFTER_SPOTX=1 ;;
     yes|y) YES=1 ;;
     quiet|q) QUIET=1 ;;
     help|h) usage; exit 0 ;;
@@ -351,9 +356,11 @@ zp_spa_ok() {  # zp_spa_ok ARCHIVE FILE...  -> spot-lyric/<basename> entries mat
   e="$(zip_eocd "$spa")" || return 1
   read -r count cdsize cdoff <<< "$e"
   while read -r start len method c0 c1 c2 c3 csize usize lho name; do
-    case "$name" in spot-lyric/*)
-      case "$want" in *" $name "*) ;; *) return 1 ;; esac
-      seen="$seen$name " ;;
+    case "$name" in
+      spot-lyric/) continue ;;   # directory entry added when repacked by zip -r (e.g. SpotX-Bash)
+      spot-lyric/*)
+        case "$want" in *" $name "*) ;; *) return 1 ;; esac
+        seen="$seen$name " ;;
     esac
   done < <(zip_central "$spa" "$cdoff" "$cdsize")
   for f in "$@"; do
@@ -362,6 +369,21 @@ zp_spa_ok() {  # zp_spa_ok ARCHIVE FILE...  -> spot-lyric/<basename> entries mat
     [[ $(zip_read "$spa" "$name" | sha256) == "$(sha256 < "$f")" ]] || return 1
   done
   return 0
+}
+# Fingerprint of all non-spot-lyric file entries (name + CRC-32 + uncompressed size).
+# Differs when another patcher (e.g. SpotX-Bash) modified xpui.spa on top of spot-lyric.
+zp_base_sig() {  # zp_base_sig ARCHIVE -> sha256
+  local e count cdsize cdoff
+  e="$(zip_eocd "$1")" || return 1
+  read -r count cdsize cdoff <<< "$e"
+  zip_central "$1" "$cdoff" "$cdsize" | LC_ALL=C awk '
+    {
+      name = $11
+      for (i = 12; i <= NF; i++) name = name " " $i
+      if (name == "index.html" || name == "spot-lyric/" || index(name, "spot-lyric/") == 1) next
+      if (substr(name, length(name), 1) == "/") next
+      print name, $4, $5, $6, $7, $9
+    }' | LC_ALL=C sort | sha256
 }
 zp_inject() {  # stdin html, $1 digest
   local block="<!-- spot-lyric:start v$VERSION sha=$1 --><link rel=\"stylesheet\" href=\"/spot-lyric/spot-lyric.css\"><script defer=\"defer\" src=\"/spot-lyric/spot-lyric.js\"></script><!-- spot-lyric:end -->"
@@ -462,8 +484,9 @@ zip_rewrite() {
   cat "$cd" >> "$tmp"; rm -f "$cd"
   { raw 80 75 5 6; le16 0; le16 0; le16 "$keep"; le16 "$keep"; le32 "$cdsize"; le32 "$off"; le16 0; } >> "$tmp"
   # Keep the owner / mode of the archive it replaces (root-owned installs stay readable).
-  chmod "$(stat -c %a "$target" 2>/dev/null || stat -f %Lp "$target" 2>/dev/null || echo 644)" "$tmp"
-  if [[ $(id -u) == 0 ]]; then chown "$(stat -c %u:%g "$target" 2>/dev/null || stat -f %u:%g "$target")" "$tmp" 2>/dev/null || true; fi
+  local ref="$target"; [[ -e $ref ]] || ref="$src"
+  chmod "$(stat -c %a "$ref" 2>/dev/null || stat -f %Lp "$ref" 2>/dev/null || echo 644)" "$tmp"
+  if [[ $(id -u) == 0 ]]; then chown "$(stat -c %u:%g "$ref" 2>/dev/null || stat -f %u:%g "$ref")" "$tmp" 2>/dev/null || true; fi
   mv -f "$tmp" "$target"
 }
 xpui() {  # xpui <patch|restore|status> APPS [js css]
@@ -486,10 +509,24 @@ xpui() {  # xpui <patch|restore|status> APPS [js css]
       [[ -f $spa ]] || { echo "xpui.spa not found in $apps"; return 1; }
       current="$(zip_read "$spa" index.html | zp_marker)"
       [[ $current == "$VERSION $digest" ]] && zp_spa_ok "$spa" "$js" "$css" "$comments" && { echo "UNCHANGED spa"; return 0; }
-      if [[ -z $current ]]; then cp -p "$spa" "$backup"      # fresh / freshly updated archive = new original
-      elif [[ ! -f $backup && $current != "$VERSION $digest" ]]; then echo "xpui.spa is patched but the backup is missing; reinstall Spotify"; return 1
-      fi
       stage="$(mktemp -d)"
+      if [[ -z $current ]]; then
+        cp -p "$spa" "$backup"      # fresh / freshly updated archive = new original
+      elif [[ -f $backup ]]; then
+        # Another patcher (e.g. SpotX-Bash) modified xpui.spa after spot-lyric:
+        # refresh the backup from the current archive (stripped of spot-lyric) so
+        # updating or restoring never wipes out those external patches.
+        local bsig ssig
+        bsig="$(zp_base_sig "$backup" 2>/dev/null || true)"
+        ssig="$(zp_base_sig "$spa" 2>/dev/null || true)"
+        if [[ -z $bsig || $bsig != "$ssig" ]]; then
+          zip_read "$spa" index.html | sed -E "s#$ZP_BLOCK_RE##" > "$stage/clean.html" || { rm -rf "$stage"; echo "xpui.spa: 读不到 index.html"; return 1; }
+          ZR_HTML="$stage/clean.html" ZR_JS="" ZR_CSS="" ZR_COMMENTS="" zip_rewrite "$spa" "$backup" || { rm -rf "$stage"; return 1; }
+        fi
+      elif [[ $current != "$VERSION $digest" ]]; then
+        rm -rf "$stage"
+        echo "xpui.spa is patched but the backup is missing; reinstall Spotify"; return 1
+      fi
       # Repairing drifted assets without a backup: the archive itself is the base —
       # its index.html is already injected and zp_inject normalises the block.
       local base="$backup"; [[ -f $backup ]] || base="$spa"
@@ -507,11 +544,17 @@ xpui() {  # xpui <patch|restore|status> APPS [js css]
         rm -rf "$folder/spot-lyric"
       fi
       if [[ -f $spa && -n "$(zip_read "$spa" index.html | zp_marker)" ]]; then
-        if [[ -f $backup ]]; then cp -p "$backup" "$spa.tmp" && mv -f "$spa.tmp" "$spa"
+        local bsig="" ssig=""
+        if [[ -f $backup ]]; then
+          bsig="$(zp_base_sig "$backup" 2>/dev/null || true)"
+          ssig="$(zp_base_sig "$spa" 2>/dev/null || true)"
+        fi
+        if [[ -f $backup && -n $bsig && $bsig == "$ssig" ]]; then
+          cp -p "$backup" "$spa.tmp" && mv -f "$spa.tmp" "$spa"
         else
           stage="$(mktemp -d)"
           zip_read "$spa" index.html | sed -E "s#$ZP_BLOCK_RE##" > "$stage/index.html"
-          ZR_HTML="$stage/index.html" ZR_JS="" ZR_CSS="" zip_rewrite "$spa" "$spa" || { rm -rf "$stage"; return 1; }
+          ZR_HTML="$stage/index.html" ZR_JS="" ZR_CSS="" ZR_COMMENTS="" zip_rewrite "$spa" "$spa" || { rm -rf "$stage"; return 1; }
           rm -rf "$stage"
         fi
         restored=1
@@ -557,10 +600,14 @@ macos_resign() {
   command -v codesign >/dev/null 2>&1 || { warn "未找到 codesign，跳过重新签名（如 Spotify 无法启动，请安装 Xcode Command Line Tools：xcode-select --install）"; return 0; }
   local run=""; [[ -w "$SPOTIFY_DIR" ]] || { run=privileged; need_root "重新签名 Spotify.app"; }
   $run xattr -cr "$SPOTIFY_DIR" 2>/dev/null || true
-  if $run codesign -f --deep -s - "$SPOTIFY_DIR" >/dev/null 2>&1 && codesign --verify --deep --strict "$SPOTIFY_DIR" >/dev/null 2>&1; then
+  # Try non-deep signing first: we only modify Contents/Resources/Apps/xpui.spa, whereas
+  # --deep would re-sign Contents/MacOS/Spotify.bak and break SpotX-Bash's xpui.bak.info hash.
+  if $run codesign -f -s - "$SPOTIFY_DIR" >/dev/null 2>&1 && codesign --verify --deep --strict "$SPOTIFY_DIR" >/dev/null 2>&1; then
+    say "已重新签名 Spotify.app（ad-hoc）"
+  elif [[ ! -f "$APPS/xpui.bak.info" ]] && $run codesign -f --deep -s - "$SPOTIFY_DIR" >/dev/null 2>&1 && codesign --verify --deep --strict "$SPOTIFY_DIR" >/dev/null 2>&1; then
     say "已重新签名 Spotify.app（ad-hoc）"
   else
-    warn "重新签名失败。若 Spotify 打不开，请运行：codesign -f --deep -s - \"$SPOTIFY_DIR\""
+    warn "重新签名失败。若 Spotify 打不开，请运行：codesign -f -s - \"$SPOTIFY_DIR\""
   fi
 }
 macos_permission_hint() {
@@ -568,10 +615,130 @@ macos_permission_hint() {
   warn "请到 系统设置 > 隐私与安全性 > App 管理（或 完全磁盘访问权限）中允许当前终端 App，然后重新运行。"
 }
 
+# --------------------------------------------------------- SpotX-Bash guard ---
+# SpotX-Bash holds /tmp/spotx-client-<sha256>.lock (owner: "<token>:<pid>:<target>")
+# from start until exit. Modifying xpui.spa while SpotX-Bash is running breaks its
+# dpkg md5sum verification (Linux --installdeb) and bundle fingerprint (macOS).
+SPOTX_LOCK_DIR="${SPOT_LYRIC_SPOTX_LOCK_DIR:-/tmp}"
+SPOTX_WAIT_MAX="${SPOT_LYRIC_SPOTX_WAIT_MAX:-600}"
+SPOTX_WAIT_STEP="${SPOT_LYRIC_SPOTX_WAIT_STEP:-1}"
+WAIT_LOCK=""
+pid_alive() {
+  [[ $1 =~ ^[0-9]+$ ]] || return 1
+  kill -0 "$1" 2>/dev/null && return 0
+  ps -p "$1" >/dev/null 2>&1
+}
+spotx_active_pid() {  # prints active SpotX-Bash PID (or "locked") for $SPOTIFY_DIR
+  local lock line tok pid target want_base expected_lock
+  want_base="${SPOTIFY_DIR##*/}"
+  for lock in "$SPOTX_LOCK_DIR"/spotx-client-*.lock; do
+    [[ -d $lock ]] || continue
+    if [[ -r "$lock/owner" ]]; then
+      line="$(head -n1 "$lock/owner" 2>/dev/null || true)"
+      tok="${line%%:*}"; line="${line#*:}"
+      pid="${line%%:*}"; target="${line#*:}"
+      pid_alive "$pid" || continue
+      if [[ $PLATFORM == macos ]]; then
+        case "$target" in
+          "$SPOTIFY_DIR"|macos:*:*:"$want_base") printf '%s' "$pid"; return 0 ;;
+        esac
+      else
+        [[ $target == "$SPOTIFY_DIR" ]] && { printf '%s' "$pid"; return 0; }
+      fi
+    fi
+  done
+  if [[ $PLATFORM == linux ]]; then
+    expected_lock="$SPOTX_LOCK_DIR/spotx-client-$(printf '%s' "$SPOTIFY_DIR" | sha256).lock"
+    if [[ -d $expected_lock && ! -r "$expected_lock/owner" ]]; then
+      printf '%s' "locked"; return 0
+    fi
+    if [[ -r /proc/$$/status ]]; then
+      local p=$$ ppid cmd
+      while [[ $p -gt 1 ]]; do
+        cmd="$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null || true)"
+        case "$cmd" in *"/var/tmp/spotx-deb."*) printf '%s' "$p"; return 0 ;; esac
+        ppid="$(awk '/^PPid:/ { print $2; exit }' "/proc/$p/status" 2>/dev/null || true)"
+        [[ $ppid =~ ^[0-9]+$ && $ppid != "$p" ]] || break
+        p="$ppid"
+      done
+    fi
+  fi
+  return 1
+}
+spotx_invoking_apt() {
+  [[ $PLATFORM == linux && -r /proc/$$/status ]] || return 1
+  local p=$$ ppid comm cmd
+  while [[ $p -gt 1 ]]; do
+    comm="$(cat "/proc/$p/comm" 2>/dev/null || true)"
+    case "$comm" in apt|apt-get|dpkg) return 0 ;; esac
+    cmd="$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null || true)"
+    case "$cmd" in *"/var/tmp/spotx-deb."*) return 0 ;; esac
+    ppid="$(awk '/^PPid:/ { print $2; exit }' "/proc/$p/status" 2>/dev/null || true)"
+    [[ $ppid =~ ^[0-9]+$ && $ppid != "$p" ]] || break
+    p="$ppid"
+  done
+  return 1
+}
+acquire_wait_lock() {
+  local key oldpid
+  key="$(printf '%s' "$SPOTIFY_DIR" | sha256)"
+  WAIT_LOCK="$SPOTX_LOCK_DIR/spot-lyric-wait-${key}.lock"
+  if mkdir "$WAIT_LOCK" 2>/dev/null; then
+    printf '%s\n' "$$" > "$WAIT_LOCK/pid"
+    trap 'rm -rf "$WAIT_LOCK" 2>/dev/null || true' EXIT
+    return 0
+  fi
+  oldpid="$(head -n1 "$WAIT_LOCK/pid" 2>/dev/null || true)"
+  if [[ -n $oldpid ]] && pid_alive "$oldpid"; then return 1; fi
+  rm -rf "$WAIT_LOCK" 2>/dev/null || true
+  mkdir "$WAIT_LOCK" 2>/dev/null || return 1
+  printf '%s\n' "$$" > "$WAIT_LOCK/pid"
+  trap 'rm -rf "$WAIT_LOCK" 2>/dev/null || true' EXIT
+  return 0
+}
+wait_for_spotx() {
+  local i=0
+  while spotx_active_pid >/dev/null 2>&1; do
+    i=$((i + 1))
+    (( i > SPOTX_WAIT_MAX )) && return 1
+    sleep "$SPOTX_WAIT_STEP"
+  done
+  sleep "$SPOTX_WAIT_STEP"
+  while spotx_active_pid >/dev/null 2>&1; do
+    i=$((i + 1))
+    (( i > SPOTX_WAIT_MAX )) && return 1
+    sleep "$SPOTX_WAIT_STEP"
+  done
+  return 0
+}
+guard_spotx_sync() {
+  if spotx_active_pid >/dev/null 2>&1; then
+    say "检测到 SpotX-Bash 正在运行，等待其完成后继续…"
+    wait_for_spotx || die "等待 SpotX-Bash 超时，请在其完成后重试"
+  fi
+}
+spawn_after_spotx() {  # spawn_after_spotx ARGS...
+  if command -v setsid >/dev/null 2>&1; then
+    setsid -f bash -c '
+      if [ -d /proc/$$/fd ]; then
+        for fd in /proc/$$/fd/*; do
+          n="${fd##*/}"
+          case "$n" in [012]|*[!0-9]*) ;; *) eval "exec ${n}>&-" 2>/dev/null || true ;; esac
+        done
+      fi
+      exec bash "$@"
+    ' _ "$ROOT/patch.sh" "$@" </dev/null >/dev/null 2>&1 ||
+      nohup bash "$ROOT/patch.sh" "$@" </dev/null >/dev/null 2>&1 &
+  else
+    nohup bash "$ROOT/patch.sh" "$@" </dev/null >/dev/null 2>&1 &
+  fi
+}
+
 PATCH_CHANGED=0
 do_apply() {  # do_apply MODE SERVER REQUEST
   local tmp result
   [[ $SPOTIFY_DIR == /snap/* ]] && die "Snap 版 Spotify 是只读文件系统，无法注入。请改用 deb 或 flatpak 版本。"
+  guard_spotx_sync
   tmp="$(mktemp -d)"
   build_bundle "$tmp" "$1" "$2" "$3"
   if ! result="$(run_patcher patch "$tmp/spot-lyric.js" "$tmp/spot-lyric.css" "$tmp/spot-lyric-comments.js" 2>&1)"; then
@@ -839,7 +1006,7 @@ install_hook() {  # install_hook MODE SERVER REQUEST
   <key>Label</key><string>$REAPPLY_LABEL</string>
   <key>ProgramArguments</key>
   <array><string>/bin/bash</string><string>$dir/patch.sh</string><string>apply</string><string>--yes</string><string>--quiet</string>
-    <string>--no-restart</string><string>--mode</string><string>$mode</string><string>--request</string><string>$request</string><string>--server</string><string>$server</string>
+    <string>--no-restart</string><string>--defer-spotx</string><string>--mode</string><string>$mode</string><string>--request</string><string>$request</string><string>--server</string><string>$server</string>
     <string>--spotify-path</string><string>$SPOTIFY_DIR</string></array>
   <key>RunAtLoad</key><true/>
   <key>WatchPaths</key><array><string>$APPS/xpui.spa</string></array>
@@ -870,7 +1037,7 @@ PLIST
   say "已安装 apt 钩子：${APT_HOOK_FILE}（spotify-client 升级后自动重新注入）"
 }
 apt_hook_line() {  # apt_hook_line MODE SERVER REQUEST
-  printf '%s\n' "DPkg::Post-Invoke { \"if [ -x $APT_HOOK_DIR/patch.sh ] && [ -d '$APPS' ]; then $APT_HOOK_DIR/patch.sh apply --yes --quiet --no-restart --mode $1 --request $3 --server $2 --spotify-path '$SPOTIFY_DIR' || true; fi\"; };"
+  printf '%s\n' "DPkg::Post-Invoke { \"if [ -x $APT_HOOK_DIR/patch.sh ] && [ -d '$APPS' ]; then $APT_HOOK_DIR/patch.sh apply --yes --quiet --no-restart --defer-spotx --mode $1 --request $3 --server $2 --spotify-path '$SPOTIFY_DIR' || true; fi\"; };"
 }
 remove_hook() {
   if [[ $PLATFORM == macos ]]; then
@@ -1068,6 +1235,7 @@ show_spotify() {
 }
 restore_cmd() {  # restore_cmd restore|uninstall
   local result changed=0
+  guard_spotx_sync
   result="$(run_patcher restore)" || die "还原失败：$result"
   if [[ $result == *RESTORED* ]]; then say "已还原 Spotify 原始文件"; macos_resign; changed=1; else say "Spotify 未被修改，无需还原"; fi
   if [[ $1 == uninstall ]]; then
@@ -1106,7 +1274,24 @@ case "$COMMAND" in
   apply)
     need_spotify
     mode="${MODE:-$(current_mode)}"
-    do_apply "$mode" "$(current_server)" "$(current_request "$mode")"
+    server="$(current_server)"
+    req="$(current_request "$mode")"
+    if [[ $AFTER_SPOTX == 1 ]]; then
+      acquire_wait_lock || exit 0
+      wait_for_spotx || exit 0
+    elif spotx_active_pid >/dev/null 2>&1; then
+      if [[ $DEFER_SPOTX == 1 ]] || spotx_invoking_apt; then
+        if [[ $PLATFORM == linux ]]; then
+          spawn_after_spotx apply --yes --quiet --no-restart --after-spotx \
+            --mode "$mode" --request "$req" --server "$server" --spotify-path "$SPOTIFY_DIR"
+          exit 0
+        else
+          acquire_wait_lock || exit 0
+          wait_for_spotx || exit 0
+        fi
+      fi
+    fi
+    do_apply "$mode" "$server" "$req"
     restart_spotify "$PATCH_CHANGED"
     ;;
   restore|uninstall)

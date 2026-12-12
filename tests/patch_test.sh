@@ -86,6 +86,22 @@ run_unix_suite() {  # name platform spotify_path apps_dir original_spa
   rm -f "$apps/xpui.spa.spot-lyric.bak"
   run "${sh[@]}" restore --no-restart --spotify-path "$path"
   check "restore without backup strips the plugin" '[[ $out == *已还原* ]] && unzip -tqq "$apps/xpui.spa" && [[ $(unzip -Z1 "$apps/xpui.spa" | grep -c "^spot-lyric/") -eq 0 && -z $(marker "$apps/xpui.spa") ]]'
+  # SpotX-Bash interop: SpotX unpacks xpui.spa, patches xpui.js, and repacks with `zip -r`
+  # (which adds a `spot-lyric/` directory entry). Subsequent spot-lyric apply/update/restore
+  # must ignore that directory entry and preserve SpotX's changes instead of overwriting with
+  # the pre-SpotX backup.
+  cp "$orig" "$apps/xpui.spa"
+  "${sh[@]}" apply --yes --mode cloud --no-restart --spotify-path "$path" >/dev/null 2>&1 || true
+  ( rm -rf "$WORK/spotx-repack" && mkdir -p "$WORK/spotx-repack" && unzip -qq "$apps/xpui.spa" -d "$WORK/spotx-repack" &&
+    printf '\n//# SpotX was here\n' >> "$WORK/spotx-repack/xpui.js" &&
+    cd "$WORK/spotx-repack" && rm -f "$apps/xpui.spa" && zip -qq -r "$apps/xpui.spa" . )
+  run "${sh[@]}" apply --yes --mode cloud --no-restart --spotify-path "$path"
+  check "SpotX repack: same apply is a no-op and keeps SpotX" '[[ $out == *无需修改* ]] && unzip -p "$apps/xpui.spa" xpui.js | grep -q "SpotX was here"'
+  run "${sh[@]}" apply --yes --mode local --no-restart --spotify-path "$path"
+  check "SpotX repack: update/mode change preserves SpotX" '[[ $out == *已注入* && $(baked "$apps/xpui.spa" local) -eq 1 ]] && unzip -p "$apps/xpui.spa" xpui.js | grep -q "SpotX was here" && unzip -tqq "$apps/xpui.spa"'
+  run "${sh[@]}" restore --no-restart --spotify-path "$path"
+  check "SpotX repack: restore strips only spot-lyric and keeps SpotX" '[[ $out == *已还原* && -z $(marker "$apps/xpui.spa") && $(unzip -Z1 "$apps/xpui.spa" | grep -c "^spot-lyric/") -eq 0 ]] && unzip -p "$apps/xpui.spa" xpui.js | grep -q "SpotX was here" && unzip -tqq "$apps/xpui.spa"'
+  cp "$orig" "$apps/xpui.spa"
   DIGESTS+=("$name=${m1#* }")
 }
 
@@ -105,6 +121,49 @@ if [[ -f "$SRC/mac/Spotify.app/Contents/Resources/Apps/xpui.spa" ]]; then
   check "macOS: direct mode refused" '[[ $out == *不支持直连* ]]'
   out="$(env SPOT_LYRIC_PLATFORM=macos "$BASH_BIN" "$ROOT/patch.sh" install --yes --mode cloud --request direct --no-restart --spotify-path "$app" 2>&1 || true)"
   check "macOS: cloud mode with direct requests refused" '[[ $out == *不支持直连* ]]'
+  # macOS codesign with SpotX backup record present: must use non-deep signing so
+  # Contents/MacOS/Spotify.bak is never modified (which would break xpui.bak.info).
+  mkdir -p "$WORK/macbin" "$app/Contents/MacOS"
+  printf 'fake-bak' > "$app/Contents/MacOS/Spotify.bak"
+  printf 'spotx-backup-v1\n1.3.4.258\n0000\n0000\n' > "$app/Contents/Resources/Apps/xpui.bak.info"
+  cat > "$WORK/macbin/codesign" <<'CS'
+#!/bin/sh
+echo "codesign $*" >> "$MOCK_CS_LOG"
+exit 0
+CS
+  printf '#!/bin/sh\nexit 0\n' > "$WORK/macbin/xattr"
+  chmod +x "$WORK/macbin/codesign" "$WORK/macbin/xattr"
+  cp "$SRC/mac/Spotify.app/Contents/Resources/Apps/xpui.spa" "$app/Contents/Resources/Apps/xpui.spa"
+  rm -f "$WORK/mac_cs.log"
+  env PATH="$WORK/macbin:$PATH" MOCK_CS_LOG="$WORK/mac_cs.log" SPOT_LYRIC_PLATFORM=macos \
+    "$BASH_BIN" "$ROOT/patch.sh" apply --yes --mode cloud --no-restart --spotify-path "$app" >/dev/null 2>&1 || true
+  check "macOS: resign uses non-deep codesign when SpotX backup exists" 'grep -q "^codesign -f -s -" "$WORK/mac_cs.log" && ! grep -q -- "--deep -s -" "$WORK/mac_cs.log"'
+fi
+# Linux --defer-spotx (apt DPkg::Post-Invoke while SpotX-Bash --installdeb holds its lock):
+# must exit immediately leaving xpui.spa untouched for md5sum verification, then apply after SpotX releases its lock.
+if [[ -f "$SRC/linux/xpui.spa" ]]; then
+  echo "== SpotX-Bash lock deferral (linux)"
+  sd="$WORK/spotx-defer"; mkdir -p "$sd/Apps" "$WORK/spotx-locks"
+  cp "$SRC/linux/xpui.spa" "$sd/Apps/xpui.spa"
+  sd_real="$(cd "$sd" && pwd -P)"
+  skey="$(printf '%s' "$sd_real" | (command -v sha256sum >/dev/null 2>&1 && sha256sum || shasum -a 256) | cut -c1-64)"
+  slock="$WORK/spotx-locks/spotx-client-${skey}.lock"
+  mkdir -p "$slock"
+  sleep 30 & spid=$!
+  printf 'tok:%s:%s\n' "$spid" "$sd_real" > "$slock/owner"
+  orig_defer_sha="$(sha "$sd/Apps/xpui.spa")"
+  env SPOT_LYRIC_PLATFORM=linux SPOT_LYRIC_SPOTX_LOCK_DIR="$WORK/spotx-locks" SPOT_LYRIC_SPOTX_WAIT_STEP=0.1 \
+    "$BASH_BIN" "$ROOT/patch.sh" apply --yes --quiet --no-restart --defer-spotx --mode cloud --request server --spotify-path "$sd"
+  check "defer-spotx leaves stock xpui.spa untouched during SpotX apt-get" '[[ $(sha "$sd/Apps/xpui.spa") == "$orig_defer_sha" && -z $(marker "$sd/Apps/xpui.spa") ]]'
+  # Simulate SpotX patching xpui.spa and releasing its lock.
+  ( rm -rf "$WORK/spotx-defer-repack" && mkdir -p "$WORK/spotx-defer-repack" && unzip -qq "$sd/Apps/xpui.spa" -d "$WORK/spotx-defer-repack" &&
+    printf '\n//# SpotX was here\n' >> "$WORK/spotx-defer-repack/xpui.js" &&
+    cd "$WORK/spotx-defer-repack" && rm -f "$sd/Apps/xpui.spa" && zip -qq -r "$sd/Apps/xpui.spa" . )
+  kill "$spid" 2>/dev/null || true; wait "$spid" 2>/dev/null || true
+  rm -rf "$slock"
+  # Wait up to 5s for the deferred background apply to finish.
+  for _ in $(seq 1 50); do [[ -n $(marker "$sd/Apps/xpui.spa") ]] && break; sleep 0.1; done
+  check "deferred apply injects spot-lyric on top of SpotX once lock releases" '[[ -n $(marker "$sd/Apps/xpui.spa") ]] && unzip -p "$sd/Apps/xpui.spa" xpui.js | grep -q "SpotX was here" && unzip -tqq "$sd/Apps/xpui.spa"'
 fi
 if [[ -f "$SRC/win/Apps/xpui.spa" ]]; then
   d="$WORK/win/Spotify"; mkdir -p "$d/Apps"; cp "$SRC/win/Apps/xpui.spa" "$d/Apps/"
